@@ -9,6 +9,8 @@ import kotlinx.collections.immutable.persistentListOf
 @Stable
 data class BackupConfigUiState(
     val settings: BackupSettings = BackupSettings(),
+    val sharedSyncEnabled: Boolean = false,
+    val sharedSyncBusy: Boolean = false,
     val activeSheet: BackupConfigSheet? = null,
     val activeDialog: BackupConfigDialog? = null,
     val backupNames: ImmutableList<String> = persistentListOf(),
@@ -47,6 +49,8 @@ sealed interface BackupConfigDialog {
 }
 
 sealed interface BackupConfigIntent {
+    data class SetSharedSync(val enabled: Boolean) : BackupConfigIntent
+    data object SyncSharedNow : BackupConfigIntent
     data class SetWebDavUrl(val value: String) : BackupConfigIntent
     data class SetWebDavDir(val value: String) : BackupConfigIntent
     data class SetWebDavDeviceName(val value: String) : BackupConfigIntent

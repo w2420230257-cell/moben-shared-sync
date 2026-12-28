@@ -76,6 +76,7 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
     override fun onActivityStarted(activity: Activity) {
         startedActivities.add(activity)
         _appVisible.value = true
+        io.legado.app.help.storage.SharedLibraryWebDav.schedule()
         LogUtils.d(TAG, "${activity::class.simpleName} onStart")
     }
 
@@ -101,6 +102,7 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
     override fun onActivityStopped(activity: Activity) {
         startedActivities.remove(activity)
         _appVisible.value = startedActivities.isNotEmpty()
+        if (startedActivities.isEmpty()) io.legado.app.help.storage.SharedLibraryWebDav.schedule(force = true)
         LogUtils.d(TAG, "${activity::class.simpleName} onStop")
     }
 

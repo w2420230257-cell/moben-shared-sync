@@ -132,6 +132,9 @@ interface ReadRecordDao {
     @Query("DELETE FROM readRecordDetail WHERE bookName = :bookName AND bookAuthor = :bookAuthor")
     fun deleteDetailByName(bookName: String, bookAuthor: String)
 
+    @Query("DELETE FROM readRecordDetail WHERE deviceId = :deviceId AND bookName = :bookName AND bookAuthor = :author")
+    suspend fun deleteSharedDetails(deviceId: String, bookName: String, author: String)
+
     /** 删除指定书籍指定日期的统计详情。 */
     @Query("DELETE FROM readRecordDetail WHERE bookName = :bookName AND bookAuthor = :bookAuthor AND date = :date")
     suspend fun deleteDetailByNameAndDate(bookName: String, bookAuthor: String, date: String)

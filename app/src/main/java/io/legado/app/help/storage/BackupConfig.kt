@@ -9,6 +9,7 @@ import io.legado.app.utils.fromJsonObject
 import splitties.init.appCtx
 
 internal val alwaysIgnoredPreferenceKeys = setOf(
+    SharedLibraryWebDav.enabledKey,
     PreferKey.defaultCover,
     PreferKey.defaultCoverDark,
     PreferKey.backupPath,

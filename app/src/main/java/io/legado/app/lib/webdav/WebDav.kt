@@ -66,6 +66,7 @@ open class WebDav(
                     <a:getcontentlength/>
                     <a:creationdate/>
                     <a:getlastmodified/>
+                    <a:getetag/>
                     %s
                 </a:prop>
             </a:propfind>"""
@@ -283,7 +284,8 @@ open class WebDav(
                     size = size,
                     contentType = contentType,
                     resourceType = resourceType,
-                    lastModify = lastModify
+                    lastModify = lastModify,
+                    etag = element.findNS("getetag", ns).firstOrNull()?.text()
                 )
                 list.add(webDavFile)
             } catch (e: MalformedURLException) {
