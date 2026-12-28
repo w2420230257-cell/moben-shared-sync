@@ -16,7 +16,7 @@ import org.koin.core.context.GlobalContext
 import io.legado.app.lib.webdav.Authorization
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.utils.GSON
-import io.legado.app.utils.getPrefBoolean
+import io.legado.app.constant.PreferKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,7 +31,7 @@ import java.util.UUID
 
 /** Initial metadata adapter; original WebDAV progress and backups stay independent. */
 internal object SharedLibraryWebDav {
-    const val enabledKey = "sharedLibrarySyncV1"
+    const val enabledKey = PreferKey.sharedLibrarySync
     private const val maxBytes = 64 * 1024 * 1024
     private const val folder = "LegadoSharedSyncV1/"
     private val mutex = Mutex()
@@ -41,7 +41,7 @@ internal object SharedLibraryWebDav {
     private var manifestCache = emptyMap<String, Pair<String, SharedLibraryManifest>>()
 
     fun schedule(force: Boolean = false) {
-        if (!appCtx.getPrefBoolean(enabledKey, false)) return
+        if (!GlobalContext.get().get<BackupSettingsGateway>().currentSettings.sharedLibrarySync) return
         if (!force && System.currentTimeMillis() - lastAttempt < 60_000) return
         lastAttempt = System.currentTimeMillis()
         scope.launch {
@@ -257,8 +257,8 @@ internal object SharedLibraryWebDav {
 
     suspend fun synchronize(): Int = mutex.withLock {
         withContext(Dispatchers.IO) {
-            if (!appCtx.getPrefBoolean(enabledKey, false)) return@withContext 0
             val settings = GlobalContext.get().get<BackupSettingsGateway>().currentSettings
+            if (!settings.sharedLibrarySync) return@withContext 0
             val server = settings.webDavUrl.trim().ifEmpty { "https://dav.jianguoyun.com/dav/" }
             val username = settings.webDavAccount
             val password = settings.webDavPassword

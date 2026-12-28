@@ -260,6 +260,7 @@ internal fun TranslationSettings.toPrefMap(): Map<String, Any?> = mapOf(
 )
 
 internal fun Preferences.toBackupSettings(): BackupSettings = BackupSettings(
+    sharedLibrarySync = compatDsBoolean(PreferKey.sharedLibrarySync) ?: false,
     webDavUrl = compatDsString(PreferKey.webDavUrl).orEmpty(),
     webDavAccount = compatDsString(PreferKey.webDavAccount).orEmpty(),
     webDavPassword = compatDsString(PreferKey.webDavPassword).orEmpty(),
@@ -274,6 +275,7 @@ internal fun Preferences.toBackupSettings(): BackupSettings = BackupSettings(
 )
 
 internal fun BackupSettings.toPrefMap(): Map<String, Any?> = mapOf(
+    PreferKey.sharedLibrarySync to sharedLibrarySync,
     PreferKey.webDavUrl to webDavUrl,
     PreferKey.webDavAccount to webDavAccount,
     PreferKey.webDavPassword to webDavPassword,

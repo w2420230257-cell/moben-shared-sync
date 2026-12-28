@@ -9,7 +9,6 @@ import kotlinx.collections.immutable.persistentListOf
 @Stable
 data class BackupConfigUiState(
     val settings: BackupSettings = BackupSettings(),
-    val sharedSyncEnabled: Boolean = false,
     val sharedSyncBusy: Boolean = false,
     val activeSheet: BackupConfigSheet? = null,
     val activeDialog: BackupConfigDialog? = null,

@@ -84,6 +84,7 @@ object PreferKey {
     const val keepLight = "keep_light"
     const val readSliderMode = "read_slider_mode"
     const val webService = "webService"
+    const val sharedLibrarySync = "sharedLibrarySyncV1"
     const val webDavUrl = "web_dav_url"
     const val webDavAccount = "web_dav_account"
     const val webDavPassword = "web_dav_password"

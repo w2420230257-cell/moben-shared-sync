@@ -4,8 +4,6 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.legado.app.help.storage.SharedLibraryWebDav
-import io.legado.app.utils.getPrefBoolean
-import io.legado.app.utils.putPrefBoolean
 import io.legado.app.utils.toastOnUi
 import splitties.init.appCtx
 import io.legado.app.R
@@ -32,7 +30,6 @@ class BackupConfigViewModel(
     private val _uiState = MutableStateFlow(
         BackupConfigUiState(
             settings = settingsGateway.currentSettings,
-            sharedSyncEnabled = appCtx.getPrefBoolean(SharedLibraryWebDav.enabledKey, false),
             ignoreItems = loadIgnoreItems(),
             backupIgnoreItems = loadBackupIgnoreItems(),
             dbIgnoreItems = loadDbIgnoreItems(),
@@ -54,13 +51,12 @@ class BackupConfigViewModel(
 
     fun onIntent(intent: BackupConfigIntent) {
         when (intent) {
-            is BackupConfigIntent.SetSharedSync -> {
-                appCtx.putPrefBoolean(SharedLibraryWebDav.enabledKey, intent.enabled)
-                _uiState.update { it.copy(sharedSyncEnabled = intent.enabled) }
+            is BackupConfigIntent.SetSharedSync -> viewModelScope.launch {
+                settingsGateway.update { it.copy(sharedLibrarySync = intent.enabled) }
                 if (intent.enabled) SharedLibraryWebDav.schedule(force = true)
             }
             BackupConfigIntent.SyncSharedNow -> {
-                if (_uiState.value.sharedSyncEnabled && !_uiState.value.sharedSyncBusy) viewModelScope.launch {
+                if (_uiState.value.settings.sharedLibrarySync && !_uiState.value.sharedSyncBusy) viewModelScope.launch {
                     _uiState.update { it.copy(sharedSyncBusy = true) }
                     try {
                         val changes = SharedLibraryWebDav.synchronize()

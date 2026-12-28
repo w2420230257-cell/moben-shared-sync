@@ -219,10 +219,10 @@ fun BackupConfigScreen(
                     SwitchSettingItem(
                         title = "共享书库自动双向同步（测试）",
                         description = "与定制版小浣熊同步书架、书源、进度、笔记、规则和本地电子书。首次开启前请备份。",
-                        checked = state.sharedSyncEnabled,
+                        checked = settings.sharedLibrarySync,
                         onCheckedChange = { onIntent(BackupConfigIntent.SetSharedSync(it)) },
                     )
-                    if (state.sharedSyncEnabled) {
+                    if (settings.sharedLibrarySync) {
                         ClickableSettingItem(
                             title = if (state.sharedSyncBusy) "正在同步…" else "立即同步共享书库",
                             onClick = { onIntent(BackupConfigIntent.SyncSharedNow) },
