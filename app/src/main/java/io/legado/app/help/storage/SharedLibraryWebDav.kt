@@ -20,6 +20,7 @@ import io.legado.app.constant.PreferKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -69,7 +70,7 @@ internal object SharedLibraryWebDav {
         else -> error("invalid portable book type")
     }
 
-    private fun snapshot(localFiles: Map<String, Pair<SharedLocalBook, File>> = emptyMap()): Map<String, String> = buildMap {
+    private fun snapshot(localFiles: Map<String, Pair<SharedLocalBook, File>>, legacyDeviceId: String): Map<String, String> = buildMap {
         fun add(key: String, item: Any) { check(put(key, GSON.toJson(item)) == null) }
         shelf().filter(::online).forEach { book ->
             add(key(book), book.copy(type = wireType(book.type), readConfig = null, remark = null,
@@ -90,7 +91,7 @@ internal object SharedLibraryWebDav {
         appDb.rssSourceDao.all.forEach { add("rss:${it.sourceUrl}", it) }
         appDb.rssStarDao.all.forEach { add("star:${it.origin}\u0000${it.link}", it) }
         appDb.ruleSubDao.all.forEach { add("subscription:${it.id}", it) }
-        appDb.readRecordDao.all.forEach { SharedReadingRecord.from(it, appDb.readRecordDao.allDetail).let { record -> add(record.key, record) } }
+        appDb.readRecordDao.all.forEach { SharedReadingRecord.from(it, appDb.readRecordDao.allDetail, legacyDeviceId).let { record -> add(record.key, record) } }
         localFiles.forEach { (key, entry) -> add(key, entry.first) }
         shelf().filter { online(it) || SharedLocalBook.key(it) in localFiles }.forEach { book ->
             book.remark?.takeIf { it.isNotEmpty() }?.let { add(memoKey(book), mapOf("content" to it)) }
@@ -112,7 +113,7 @@ internal object SharedLibraryWebDav {
         }
     }
 
-    private suspend fun applyIncoming(incoming: Map<String, SharedLibraryRecord>) {
+    private suspend fun applyIncoming(incoming: Map<String, SharedLibraryRecord>, legacyDeviceId: String) {
         incoming.filterKeys { it.startsWith("book:") }.forEach { (identity, change) ->
             val existing = shelf().firstOrNull { key(it) == identity }
             check(existing == null || online(existing)) { "local/online book identity conflict" }
@@ -124,13 +125,17 @@ internal object SharedLibraryWebDav {
                 if (existing != null) {
                     book.readConfig = existing.readConfig
                     book.remark = existing.remark
-                    if (book.bookUrl == existing.bookUrl) {
+                    if (book.bookUrl == existing.bookUrl && book.origin == existing.origin && book.tocUrl == existing.tocUrl) {
                         book.lastCheckTime = existing.lastCheckTime; book.lastCheckCount = existing.lastCheckCount
                         book.syncTime = existing.syncTime
                         if (existing.durChapterTime > book.durChapterTime) {
                             book.durChapterTime = existing.durChapterTime; book.durChapterIndex = existing.durChapterIndex
                             book.durChapterPos = existing.durChapterPos; book.durChapterTitle = existing.durChapterTitle
                         }
+                        appDb.bookDao.update(book)
+                    } else if (book.bookUrl == existing.bookUrl) {
+                        // The URL alone is not a sufficient edition identity.
+                        appDb.bookChapterDao.delByBook(existing.bookUrl)
                         appDb.bookDao.update(book)
                     } else appDb.bookDao.replace(existing, book)
                 } else appDb.bookDao.insert(book)
@@ -160,7 +165,7 @@ internal object SharedLibraryWebDav {
         applyItems(incoming, "subscription", appDb.ruleSubDao.all, { "subscription:${it.id}" },
             { appDb.ruleSubDao.delete(it) }, { appDb.ruleSubDao.insert(it) })
         incoming.filterKeys { it.startsWith("record:") }.forEach { (key, change) ->
-            val old = appDb.readRecordDao.all.firstOrNull { SharedReadingRecord.from(it, emptyList()).key == key }
+            val old = appDb.readRecordDao.all.firstOrNull { SharedReadingRecord.from(it, emptyList(), legacyDeviceId).key == key }
             if (change.deleted) old?.let {
                 appDb.readRecordDao.delete(it)
                 appDb.readRecordDao.deleteSharedDetails(it.deviceId, it.bookName, it.bookAuthor)
@@ -168,7 +173,7 @@ internal object SharedLibraryWebDav {
             else {
                 val value = GSON.fromJson(change.value, SharedReadingRecord::class.java)
                 check(value.key == key)
-                val native = value.native()
+                val native = value.native(legacyDeviceId)
                 appDb.readRecordDao.insert(native)
                 value.dailyReadTimes?.forEach { (date, duration) ->
                     check(date.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")) && duration >= 0)
@@ -255,8 +260,20 @@ internal object SharedLibraryWebDav {
         }
     }
 
+    private class LocalChangedDuringSync : IllegalStateException()
+
     suspend fun synchronize(): Int = mutex.withLock {
-        withContext(Dispatchers.IO) {
+        for (attempt in 0..1) {
+            try { return@withLock synchronizeAttempt() }
+            catch (_: LocalChangedDuringSync) { delay(350L * (attempt + 1)) }
+        }
+        synchronizeAttempt()
+    }
+
+    private suspend fun synchronizeAttempt(): Int = withContext(Dispatchers.IO) {
+        // Fixed stage names only; never log URLs, accounts, credentials or book data.
+        var stage = "settings"
+        try {
             val settings = GlobalContext.get().get<BackupSettingsGateway>().currentSettings
             if (!settings.sharedLibrarySync) return@withContext 0
             val server = settings.webDavUrl.trim().ifEmpty { "https://dav.jianguoyun.com/dav/" }
@@ -267,13 +284,19 @@ internal object SharedLibraryWebDav {
             check(username.isNotBlank() && password.isNotEmpty()) { "WebDAV is not configured" }
             val authorization = Authorization(username, password)
             val directory = server.trimEnd('/') + "/" + folder
+            stage = "cloud-directory"
             check(WebDav(directory, authorization).makeAsDir()) { "cannot create sync directory" }
             val fingerprint = MessageDigest.getInstance("SHA-256").digest((server + "\u0000" + username).toByteArray())
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) }
             if (cachedAccount != fingerprint) { manifestCache = emptyMap(); cachedAccount = fingerprint }
             val stateFile = AtomicFile(File(appCtx.noBackupFilesDir, "shared-sync-$fingerprint.json"))
+            stage = "read-local-state"
             val state = if (stateFile.baseFile.exists()) GSON.fromJson(stateFile.readFully().decodeToString(), SharedLibraryState::class.java)
                 else SharedLibraryState()
+            // Moben's legacy local reading records may use an empty device ID.
+            // The iOS portable format requires a nonempty ID; keep it stable per actor.
+            val legacyDeviceId = "legacy-local:${state.manifest.actor}"
+            stage = "read-cloud-manifests"
             val files = WebDav(directory, authorization).listFiles().filter { !it.isDir && it.displayName.endsWith(".lgsync") }
             check(files.size <= 30)
             val nextCache = mutableMapOf<String, Pair<String, SharedLibraryManifest>>()
@@ -305,10 +328,13 @@ internal object SharedLibraryWebDav {
             manifestCache = nextCache
             val temporary = java.nio.file.Files.createTempDirectory(appCtx.cacheDir.toPath(), "shared-library-").toFile()
             try {
+            stage = "snapshot"
             val localFiles = SharedLocalBook.collect(shelf(), temporary)
-            val current = snapshot(localFiles)
+            val current = snapshot(localFiles, legacyDeviceId)
+            stage = "merge-plan"
             var plan = SharedLibrarySync.plan(current, state, remote)
             val downloads = mutableMapOf<String, File>()
+            stage = "download-attachments"
             for ((key, change) in plan.incoming) {
                 if (!key.startsWith("local:") || change.deleted || key in localFiles) continue
                 val value = GSON.fromJson(change.value, SharedLocalBook::class.java)
@@ -328,9 +354,10 @@ internal object SharedLibraryWebDav {
                 value.verify(path); downloads[key] = path
             }
             lateinit var targetFiles: Map<String, Pair<SharedLocalBook, File>>
+            stage = "verify-local-snapshot"
             appDb.withTransaction {
                 val fresh = SharedLocalBook.collect(shelf(), temporary)
-                check(snapshot(fresh) == current) { "local data changed during sync" }
+                if (snapshot(fresh, legacyDeviceId) != current) throw LocalChangedDuringSync()
                 if (!state.initialized) appDb.bookGroupDao.all.filter { it.groupId > 0 }.forEach { group ->
                     plan.incoming["group:${group.groupId}"]?.value?.let { payload ->
                         check(GSON.fromJson(payload, BookGroup::class.java).groupName == group.groupName) {
@@ -338,16 +365,22 @@ internal object SharedLibraryWebDav {
                         }
                     }
                 }
-                applyIncoming(plan.incoming)
+                stage = "apply-library"
+                applyIncoming(plan.incoming, legacyDeviceId)
+                stage = "apply-local-files"
                 applyLocalBooks(plan.incoming, fresh, downloads)
+                stage = "apply-annotations"
                 applyAnnotations(plan.incoming)
+                stage = "save-baseline"
                 targetFiles = SharedLocalBook.collect(shelf(), temporary)
-                plan = plan.copy(state = plan.state.copy(baseline = snapshot(targetFiles)))
+                plan = plan.copy(state = plan.state.copy(baseline = snapshot(targetFiles, legacyDeviceId)))
             }
+            stage = "persist-state"
             val output = stateFile.startWrite()
             try { output.write(GSON.toJson(plan.state).toByteArray()); stateFile.finishWrite(output) }
             catch (e: Throwable) { stateFile.failWrite(output); throw e }
             val manifest = plan.state.manifest
+            stage = "publish-manifest"
             if (remote.firstOrNull { it.actor == manifest.actor } != manifest) {
                 for ((key, change) in manifest.records) {
                     if (!key.startsWith("local:") || change.deleted) continue
@@ -367,6 +400,10 @@ internal object SharedLibraryWebDav {
             }
             plan.incoming.size
             } finally { temporary.deleteRecursively() }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            AppLog.put("Shared library sync stage $stage: ${e.javaClass.simpleName}")
+            throw e
         }
     }
 }

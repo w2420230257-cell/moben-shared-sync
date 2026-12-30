@@ -57,4 +57,39 @@ class SharedLibrarySyncTest {
         assertEquals(20, result.get("position").asInt)
         assertEquals(4611686018427387904L, result.get("group").asLong)
     }
+
+    @Test fun staleProgressCannotOverwriteChangedSource() {
+        val key = "book:test"
+        val initial = mapOf(key to """{"origin":"a","bookUrl":"a/book","tocUrl":"a/toc","durChapterIndex":10,"durChapterPos":5,"group":1}""")
+        val first = SharedLibrarySync.plan(initial, state(a), emptyList()).state.copy(baseline = initial)
+        val joined = SharedLibrarySync.plan(emptyMap(), state(b), listOf(first.manifest)).state.copy(baseline = initial)
+        val switched = mapOf(key to """{"origin":"b","bookUrl":"b/book","tocUrl":"b/toc","durChapterIndex":4,"durChapterPos":8,"group":1}""")
+        val remote = SharedLibrarySync.plan(switched, first, emptyList()).state
+        val stale = mapOf(key to """{"origin":"a","bookUrl":"a/book","tocUrl":"a/toc","durChapterIndex":11,"durChapterPos":50,"group":2}""")
+        val merged = SharedLibrarySync.plan(stale, joined, listOf(remote.manifest))
+        val result = JsonParser.parseString(merged.incoming[key]!!.value).asJsonObject
+        assertEquals("b", result["origin"].asString)
+        assertEquals("b/book", result["bookUrl"].asString)
+        assertEquals("b/toc", result["tocUrl"].asString)
+        assertEquals(4, result["durChapterIndex"].asInt)
+        assertEquals(8, result["durChapterPos"].asInt)
+        assertEquals(2, result["group"].asInt)
+    }
+
+    @Test fun localSourceChangeMovesWholeSourceTuple() {
+        val key = "book:test"
+        val initial = mapOf(key to """{"origin":"a","bookUrl":"a/book","tocUrl":"a/toc","durChapterIndex":10,"durChapterPos":5}""")
+        val first = SharedLibrarySync.plan(initial, state(a), emptyList()).state.copy(baseline = initial)
+        val joined = SharedLibrarySync.plan(emptyMap(), state(b), listOf(first.manifest)).state.copy(baseline = initial)
+        val remoteProgress = mapOf(key to """{"origin":"a","bookUrl":"a/book","tocUrl":"a/toc","durChapterIndex":15,"durChapterPos":90}""")
+        val remote = SharedLibrarySync.plan(remoteProgress, first, emptyList()).state
+        val switched = mapOf(key to """{"origin":"b","bookUrl":"b/book","tocUrl":"b/toc","durChapterIndex":10,"durChapterPos":5}""")
+        val merged = SharedLibrarySync.plan(switched, joined, listOf(remote.manifest))
+        val result = JsonParser.parseString(merged.state.manifest.records[key]!!.value).asJsonObject
+        assertEquals("b", result["origin"].asString)
+        assertEquals("b/book", result["bookUrl"].asString)
+        assertEquals("b/toc", result["tocUrl"].asString)
+        assertEquals(10, result["durChapterIndex"].asInt)
+        assertEquals(5, result["durChapterPos"].asInt)
+    }
 }

@@ -449,6 +449,10 @@ class ReadBookLoadDelegate(
     }
 
     private fun autoChangeSource(name: String, author: String) {
+        if (backupSettingsGateway.currentSettings.sharedLibrarySync) {
+            host.emitEffect(ReadBookEffect.ShowToast("共享书库已启用：原书源不可用，请先同步或手动换源"))
+            return
+        }
         if (!readSettingsRepository.currentSettings.autoChangeSource) return
         Coroutine.async(scope, Dispatchers.IO) {
             val sources = bookSourceRepository.getAllTextEnabledPart()

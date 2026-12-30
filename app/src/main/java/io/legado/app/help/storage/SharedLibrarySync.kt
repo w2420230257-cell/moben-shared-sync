@@ -38,12 +38,28 @@ import java.util.UUID
 internal data class SharedLibraryPlan(val state: SharedLibraryState, val incoming: Map<String, SharedLibraryRecord>)
 
 internal object SharedLibrarySync {
-    private fun overlay(value: String, before: String?, remote: String?): String {
+    // These fields describe the selected edition, not independent metadata.
+    // A position from one edition must never overwrite another edition's position.
+    private val sourceIdentity = setOf("origin", "bookUrl", "tocUrl")
+    private val sourceBound = sourceIdentity + setOf("originName", "type", "variable", "charset",
+        "latestChapterTitle", "latestChapterTime", "totalChapterNum", "durChapterIndex",
+        "durChapterPos", "durChapterTitle", "durChapterTime", "originOrder")
+
+    private fun overlay(key: String, value: String, before: String?, remote: String?): String {
         if (before == null || remote == null) return value
         val old = JsonParser.parseString(before).asJsonObject
         val local = JsonParser.parseString(value).asJsonObject
         val result = JsonParser.parseString(remote).asJsonObject
+        val isBook = key.startsWith("book:")
+        val localChangedSource = isBook && sourceIdentity.any { old.get(it) != local.get(it) }
+        val remoteChangedSource = isBook && sourceIdentity.any { old.get(it) != result.get(it) }
         (old.keySet() + local.keySet()).forEach { field ->
+            if (isBook && field in sourceBound && (localChangedSource || remoteChangedSource)) {
+                if (localChangedSource) {
+                    if (local.has(field)) result.add(field, local.get(field)) else result.remove(field)
+                }
+                return@forEach
+            }
             if (old.get(field) != local.get(field)) {
                 if (local.has(field)) result.add(field, local.get(field)) else result.remove(field)
             }
@@ -68,7 +84,7 @@ internal object SharedLibrarySync {
             val value = local[key]
             val edited = if (state.initialized) value != state.baseline[key] else value != null && key !in winners
             if (edited) {
-                val payload = value?.let { overlay(it, state.baseline[key], winners[key]?.value) }
+                val payload = value?.let { overlay(key, it, state.baseline[key], winners[key]?.value) }
                 val record = SharedLibraryRecord(++clock, own.actor, value == null, payload)
                 own.records[key] = record
                 winners[key] = record
