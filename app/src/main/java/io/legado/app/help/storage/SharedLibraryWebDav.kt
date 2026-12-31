@@ -39,7 +39,7 @@ internal object SharedLibraryWebDav {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var lastAttempt = 0L
     private var cachedAccount: String? = null
-    private var manifestCache = emptyMap<String, Pair<String, SharedLibraryManifest>>()
+    private var manifestCache = emptyMap<String, SharedLibraryCacheEntry>()
 
     fun schedule(force: Boolean = false) {
         if (!GlobalContext.get().get<BackupSettingsGateway>().currentSettings.sharedLibrarySync) return
@@ -288,7 +288,13 @@ internal object SharedLibraryWebDav {
             check(WebDav(directory, authorization).makeAsDir()) { "cannot create sync directory" }
             val fingerprint = MessageDigest.getInstance("SHA-256").digest((server + "\u0000" + username).toByteArray())
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            if (cachedAccount != fingerprint) { manifestCache = emptyMap(); cachedAccount = fingerprint }
+            val cacheFile = AtomicFile(File(appCtx.noBackupFilesDir, "shared-sync-cache-$fingerprint.json"))
+            if (cachedAccount != fingerprint) {
+                manifestCache = runCatching {
+                    GSON.fromJson(cacheFile.readFully().decodeToString(), SharedLibraryCache::class.java).entries
+                }.getOrDefault(emptyMap())
+                cachedAccount = fingerprint
+            }
             val stateFile = AtomicFile(File(appCtx.noBackupFilesDir, "shared-sync-$fingerprint.json"))
             stage = "read-local-state"
             val state = if (stateFile.baseFile.exists()) GSON.fromJson(stateFile.readFully().decodeToString(), SharedLibraryState::class.java)
@@ -297,17 +303,21 @@ internal object SharedLibraryWebDav {
             // The iOS portable format requires a nonempty ID; keep it stable per actor.
             val legacyDeviceId = "legacy-local:${state.manifest.actor}"
             stage = "read-cloud-manifests"
-            val files = WebDav(directory, authorization).listFiles().filter { !it.isDir && it.displayName.endsWith(".lgsync") }
-            check(files.size <= 30)
-            val nextCache = mutableMapOf<String, Pair<String, SharedLibraryManifest>>()
-            val remote = files.map { file ->
-                val actor = UUID.fromString(file.displayName.removeSuffix(".lgsync")).toString()
-                check(file.displayName == "$actor.lgsync" && file.size <= maxBytes)
-                val etag = file.etag
+            val files = WebDav(directory, authorization).listFiles().filter { !it.isDir && (it.displayName.endsWith(".lgsync") || it.displayName.endsWith(".lgsync2")) }
+            check(files.size <= 4096)
+            val nextCache = mutableMapOf<String, SharedLibraryCacheEntry>()
+            val remote = files.associate { file ->
+                val actor = UUID.fromString(file.displayName.take(36)).toString()
+                check(file.displayName.startsWith(actor) && file.displayName.matches(Regex("[a-z0-9-]+\\.lgsync2?")) && file.size <= maxBytes)
+                val strong = file.etag?.takeIf { it.isNotBlank() && !it.startsWith("W/") }
+                val now = System.currentTimeMillis()
+                val etag = strong?.let { "etag:$it:${file.size}:${file.lastModify}" }
+                    ?: if (file.displayName.endsWith(".lgsync") && file.lastModify > 0 && file.size > 0)
+                        "legacy:${file.lastModify}:${file.size}" else null
                 val cached = manifestCache[file.displayName]
-                if (etag != null && cached != null && cached.first == etag) {
+                if (etag != null && cached != null && cached.etag == etag && (strong != null || now - cached.verifiedAt in 0L..86_400_000L) && runCatching { SharedLibrarySync.validateFile(file.displayName, cached.manifest) }.isSuccess) {
                     nextCache[file.displayName] = cached
-                    return@map cached.second
+                    return@associate file.displayName to cached.manifest
                 }
                 val bytes = WebDav(directory + file.displayName, authorization).downloadInputStream().use { stream ->
                     val output = java.io.ByteArrayOutputStream()
@@ -320,10 +330,16 @@ internal object SharedLibraryWebDav {
                     }
                     output.toByteArray()
                 }
-                GSON.fromJson(bytes.decodeToString(), SharedLibraryManifest::class.java).also {
-                    it.validate(); check(it.actor == actor)
-                    if (etag != null) nextCache[file.displayName] = etag to it
-                }
+                val manifest = GSON.fromJson(bytes.decodeToString(), SharedLibraryManifest::class.java)
+                SharedLibrarySync.validateFile(file.displayName, manifest); check(manifest.actor == actor)
+                if (etag != null) nextCache[file.displayName] = SharedLibraryCacheEntry(etag, manifest, now)
+                file.displayName to manifest
+            }
+            check(remote.values.map { it.actor }.toSet().size <= 30)
+            if (nextCache != manifestCache) {
+                val output = cacheFile.startWrite()
+                try { output.write(GSON.toJson(SharedLibraryCache(nextCache)).toByteArray()); cacheFile.finishWrite(output) }
+                catch (e: Throwable) { cacheFile.failWrite(output); throw e }
             }
             manifestCache = nextCache
             val temporary = java.nio.file.Files.createTempDirectory(appCtx.cacheDir.toPath(), "shared-library-").toFile()
@@ -332,7 +348,7 @@ internal object SharedLibraryWebDav {
             val localFiles = SharedLocalBook.collect(shelf(), temporary)
             val current = snapshot(localFiles, legacyDeviceId)
             stage = "merge-plan"
-            var plan = SharedLibrarySync.plan(current, state, remote)
+            var plan = SharedLibrarySync.plan(current, state, remote.values.toList())
             val downloads = mutableMapOf<String, File>()
             stage = "download-attachments"
             for ((key, change) in plan.incoming) {
@@ -381,8 +397,9 @@ internal object SharedLibraryWebDav {
             catch (e: Throwable) { stateFile.failWrite(output); throw e }
             val manifest = plan.state.manifest
             stage = "publish-manifest"
-            if (remote.firstOrNull { it.actor == manifest.actor } != manifest) {
-                for ((key, change) in manifest.records) {
+            val pending = SharedLibrarySync.pendingShards(manifest, remote)
+            if (pending.isNotEmpty()) {
+                for ((key, change) in pending.values.flatMap { it.records.entries }) {
                     if (!key.startsWith("local:") || change.deleted) continue
                     val value = GSON.fromJson(change.value, SharedLocalBook::class.java)
                     value.validate()
@@ -394,9 +411,12 @@ internal object SharedLibraryWebDav {
                     value.verify(stage)
                     blob.upload(stage)
                 }
-                val bytes = GSON.toJson(manifest).toByteArray()
-                check(bytes.size <= maxBytes)
-                WebDav(directory + manifest.actor + ".lgsync", authorization).upload(bytes, "application/json")
+                for ((name, shard) in pending) {
+                    SharedLibrarySync.validateFile(name, shard)
+                    val bytes = GSON.toJson(shard).toByteArray()
+                    check(bytes.size <= maxBytes)
+                    WebDav(directory + name, authorization).upload(bytes, "application/json")
+                }
             }
             plan.incoming.size
             } finally { temporary.deleteRecursively() }

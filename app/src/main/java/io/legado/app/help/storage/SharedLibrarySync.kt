@@ -35,9 +35,45 @@ import java.util.UUID
     val seen: Map<String, String> = emptyMap()
 )
 
+@Keep internal data class SharedLibraryCacheEntry(val etag: String, val manifest: SharedLibraryManifest, val verifiedAt: Long = 0)
+@Keep internal data class SharedLibraryCache(val entries: Map<String, SharedLibraryCacheEntry> = emptyMap())
+
 internal data class SharedLibraryPlan(val state: SharedLibraryState, val incoming: Map<String, SharedLibraryRecord>)
 
 internal object SharedLibrarySync {
+    private val shardCategories = setOf("book", "source", "group", "bookmark", "replace", "rss", "star", "subscription", "record", "local", "memo")
+
+    // The original .lgsync manifests remain readable and are never rewritten by
+    // a V2 client. A small, deterministic bucket holds only post-V1 changes.
+    fun shardName(actor: String, key: String): String {
+        val category = key.substringBefore(':').takeIf { it in shardCategories } ?: "other"
+        var hash = 0x811c9dc5u
+        key.toByteArray(Charsets.UTF_8).forEach { hash = (hash xor it.toUByte().toUInt()) * 0x01000193u }
+        return "$actor-$category-${(hash and 15u).toString(16)}.lgsync2"
+    }
+
+    fun validateFile(name: String, manifest: SharedLibraryManifest) {
+        manifest.validate()
+        if (name.endsWith(".lgsync")) check(name == "${manifest.actor}.lgsync")
+        else check(manifest.records.isNotEmpty() && manifest.records.keys.all { shardName(manifest.actor, it) == name })
+    }
+
+    fun pendingShards(manifest: SharedLibraryManifest, remote: Map<String, SharedLibraryManifest>): Map<String, SharedLibraryManifest> {
+        val published = mutableMapOf<String, SharedLibraryRecord>()
+        remote.values.filter { it.actor == manifest.actor }.forEach { m ->
+            m.records.forEach { (key, record) -> if (published[key]?.let { record.newer(it) } != false) published[key] = record }
+        }
+        val result = linkedMapOf<String, SharedLibraryManifest>()
+        manifest.records.forEach { (key, record) ->
+            val previous = published[key]
+            if (previous != null && !record.newer(previous)) return@forEach
+            val name = shardName(manifest.actor, key)
+            val shard = result.getOrPut(name) { SharedLibraryManifest(actor = manifest.actor,
+                records = remote[name]?.records?.toMutableMap() ?: linkedMapOf()) }
+            shard.records[key] = record
+        }
+        return result
+    }
     // These fields describe the selected edition, not independent metadata.
     // A position from one edition must never overwrite another edition's position.
     private val sourceIdentity = setOf("origin", "bookUrl", "tocUrl")
